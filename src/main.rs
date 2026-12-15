@@ -1,4 +1,5 @@
 mod appearance;
+mod auth;
 mod cache;
 mod config;
 mod dates;
@@ -15,8 +16,9 @@ mod tui;
 
 use std::{
     env,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     process::{Command, ExitCode, Stdio},
+    time::Duration,
 };
 
 use config::Config;
@@ -37,7 +39,8 @@ USAGE:
 
 AUTH OPTIONS:
     --password       Use username/password login (login/token.php) instead of SSO
-    --no-browser     Print the SSO launch URL without running xdg-open
+    --manual         Paste the redirect URL or wstoken manually instead of automatic browser callback
+    --no-browser     Print the SSO launch URL without opening a browser
 
 CONFIG OPTIONS:
     --reset          Reset download-dir back to the default path
@@ -76,6 +79,7 @@ async fn run() -> Result<(), String> {
             run_tui(true).await
         }
         "auth" => run_auth(&args[1..]).await,
+        "auth-callback" => run_auth_callback(&args[1..]),
         "status" => run_status(&args[1..]).await,
         "logout" => run_logout(&args[1..]),
         "config" => run_config(&args[1..]),
@@ -97,30 +101,44 @@ async fn run_tui(fake: bool) -> Result<(), String> {
         tui::App::from_demo(fake::demo_data(), config)
     } else {
         let local_state = state::LocalState::load().map_err(|err| err.to_string())?;
-        match Session::load().map_err(|err| err.to_string())? {
-            Some(session) => {
-                let disk_cache = cache::DiskCache::load(&session.base_url, session.user_id);
-                tui::App::from_live(session, config, local_state, disk_cache)?
-            }
+        let session = match Session::load().map_err(|err| err.to_string())? {
+            Some(session) => session,
             None => {
-                return Err(
-                    "not signed in — run `noodle auth <moodle-url>` or try `noodle --fake`".into(),
-                );
+                if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                    println!(
+                        "Not signed in yet — starting Moodle sign-in (or run `noodle --fake` for demo mode).\n"
+                    );
+                    authenticate(AuthOptions::default()).await?
+                } else {
+                    return Err(
+                        "not signed in — run `noodle auth <moodle-url>` or try `noodle --fake`"
+                            .into(),
+                    );
+                }
             }
-        }
+        };
+        let disk_cache = cache::DiskCache::load(&session.base_url, session.user_id);
+        tui::App::from_live(session, config, local_state, disk_cache)?
     };
     tui::run(app).await
 }
 
+#[derive(Default)]
+struct AuthOptions {
+    url_arg: Option<String>,
+    use_password: bool,
+    use_manual: bool,
+    no_browser: bool,
+}
+
 async fn run_auth(args: &[String]) -> Result<(), String> {
-    let mut url_arg: Option<String> = None;
-    let mut use_password = false;
-    let mut no_browser = false;
+    let mut options = AuthOptions::default();
 
     for arg in args {
         match arg.as_str() {
-            "--password" => use_password = true,
-            "--no-browser" => no_browser = true,
+            "--password" => options.use_password = true,
+            "--manual" => options.use_manual = true,
+            "--no-browser" => options.no_browser = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -129,20 +147,31 @@ async fn run_auth(args: &[String]) -> Result<(), String> {
                 return Err(format!("unknown flag for `auth`: {flag}"));
             }
             value => {
-                if url_arg.is_some() {
+                if options.url_arg.is_some() {
                     return Err(format!("unexpected extra argument: {value}"));
                 }
-                url_arg = Some(value.to_owned());
+                options.url_arg = Some(value.to_owned());
             }
         }
     }
 
+    authenticate(options).await.map(|_| ())
+}
+
+fn run_auth_callback(args: &[String]) -> Result<(), String> {
+    let [callback_url] = args else {
+        return Err("usage: noodle auth-callback <CALLBACK_URL>".into());
+    };
+    auth::send_callback(callback_url)
+}
+
+async fn authenticate(mut options: AuthOptions) -> Result<Session, String> {
     let existing_url = Session::load()
         .ok()
         .flatten()
         .map(|session| session.base_url);
 
-    let raw_url = match url_arg {
+    let raw_url = match options.url_arg {
         Some(url) => url,
         None => {
             let prompt = match &existing_url {
@@ -158,9 +187,31 @@ async fn run_auth(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let base_url = moodle::normalize_base_url(&raw_url).map_err(|err| err.to_string())?;
+    let mut base_url = moodle::normalize_base_url(&raw_url).map_err(|err| err.to_string())?;
+    let mut public_launch_url: Option<String> = None;
 
-    let parsed_token = if use_password {
+    if let Ok(cfg) = moodle::fetch_public_config(&base_url).await {
+        if cfg.mobile_webservices_disabled() {
+            return Err(format!(
+                "Moodle Mobile web services are disabled on {base_url}"
+            ));
+        }
+        if let Some(canonical) = cfg.canonical_base_url() {
+            base_url = canonical;
+        }
+        public_launch_url = cfg
+            .launchurl
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
+        if !options.use_password && !options.use_manual && cfg.prefers_password_login() {
+            println!("Site uses Moodle username/password login — switching to credential prompt.");
+            options.use_password = true;
+        }
+    }
+
+    let parsed_token = if options.use_password {
         let username = prompt_line("Username: ")?;
         if username.is_empty() {
             return Err("username cannot be empty".into());
@@ -176,29 +227,91 @@ async fn run_auth(args: &[String]) -> Result<(), String> {
             .map_err(|err| err.to_string())?
     } else {
         let passport = moodle::generate_passport();
-        let launch_url =
-            moodle::build_sso_launch_url(&base_url, &passport).map_err(|err| err.to_string())?;
+        let auto_token = if !options.use_manual {
+            match auth::ensure_scheme_handler_registered() {
+                Ok(()) => match auth::CallbackListener::bind() {
+                    Ok(listener) => {
+                        let launch_url = moodle::build_sso_launch_url_with_options(
+                            &base_url,
+                            public_launch_url.as_deref(),
+                            &passport,
+                            moodle::DEFAULT_SSO_URL_SCHEME,
+                        )
+                        .map_err(|err| err.to_string())?;
 
-        println!("SSO launch URL:\n  {launch_url}\n");
-        if !no_browser {
-            match open_in_browser(&launch_url) {
-                Ok(()) => println!("Opened launch URL in your browser."),
-                Err(err) => println!(
-                    "Could not open browser automatically ({err}); open the URL above manually."
-                ),
+                        println!("SSO launch URL:\n  {launch_url}\n");
+                        if !options.no_browser {
+                            match open_in_browser(&launch_url) {
+                                Ok(()) => println!("Opened launch URL in your browser."),
+                                Err(err) => println!(
+                                    "Could not open browser automatically ({err}); open the URL above manually."
+                                ),
+                            }
+                        }
+                        println!("Waiting for browser sign-in to complete (Ctrl+C to cancel)...");
+                        println!(
+                            "If your browser does not redirect back automatically, re-run with `noodle auth --manual`."
+                        );
+
+                        let callback_url =
+                            listener.wait_for_callback(Duration::from_secs(300)).await?;
+                        println!("Received sign-in callback from browser.");
+                        Some(
+                            moodle::parse_token_input(&callback_url)
+                                .map_err(|err| err.to_string())?,
+                        )
+                    }
+                    Err(err) => {
+                        println!(
+                            "Could not start automatic callback listener ({err}); falling back to manual token paste.\n"
+                        );
+                        None
+                    }
+                },
+                Err(err) => {
+                    println!(
+                        "Could not enable automatic browser callback ({err}); falling back to manual token paste.\n"
+                    );
+                    None
+                }
             }
-        }
-        println!(
-            "Complete sign-in in your browser, then copy the `moodlemobile://token=...` redirect URL"
-        );
-        println!(
-            "(from your browser's DevTools Network/Console or address bar) or a raw wstoken.\n"
-        );
+        } else {
+            None
+        };
 
-        let raw_token =
-            rpassword::prompt_password("Paste moodlemobile://token=... URL or wstoken (hidden): ")
-                .map_err(|err| err.to_string())?;
-        moodle::parse_token_input(&raw_token).map_err(|err| err.to_string())?
+        if let Some(token) = auto_token {
+            token
+        } else {
+            let launch_url = moodle::build_sso_launch_url_with_options(
+                &base_url,
+                public_launch_url.as_deref(),
+                &passport,
+                "moodlemobile",
+            )
+            .map_err(|err| err.to_string())?;
+
+            println!("SSO launch URL:\n  {launch_url}\n");
+            if !options.no_browser {
+                match open_in_browser(&launch_url) {
+                    Ok(()) => println!("Opened launch URL in your browser."),
+                    Err(err) => println!(
+                        "Could not open browser automatically ({err}); open the URL above manually."
+                    ),
+                }
+            }
+            println!(
+                "Complete sign-in in your browser, then copy the `moodlemobile://token=...` redirect URL"
+            );
+            println!(
+                "(from your browser's DevTools Network/Console or address bar) or a raw wstoken.\n"
+            );
+
+            let raw_token = rpassword::prompt_password(
+                "Paste moodlemobile://token=... URL or wstoken (hidden): ",
+            )
+            .map_err(|err| err.to_string())?;
+            moodle::parse_token_input(&raw_token).map_err(|err| err.to_string())?
+        }
     };
 
     println!("Verifying token with {base_url}...");
@@ -236,7 +349,7 @@ async fn run_auth(args: &[String]) -> Result<(), String> {
     if let Some(path) = paths::session_path() {
         println!("  Session:  {}", path.display());
     }
-    Ok(())
+    Ok(session)
 }
 
 async fn run_status(args: &[String]) -> Result<(), String> {
@@ -355,7 +468,12 @@ fn prompt_line(prompt: &str) -> Result<String, String> {
 }
 
 fn open_in_browser(url: &str) -> io::Result<()> {
-    Command::new("xdg-open")
+    #[cfg(target_os = "macos")]
+    let launcher = "open";
+    #[cfg(not(target_os = "macos"))]
+    let launcher = "xdg-open";
+
+    Command::new(launcher)
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

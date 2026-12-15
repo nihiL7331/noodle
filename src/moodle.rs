@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fmt, fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,6 +20,7 @@ use crate::model::{
 };
 
 const MOBILE_SERVICE: &str = "moodle_mobile_app";
+pub const DEFAULT_SSO_URL_SCHEME: &str = "noodle";
 const USER_AGENT: &str = concat!("noodle/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug)]
@@ -1057,6 +1058,104 @@ pub async fn login_with_password(
     })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct IdentityProvider {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct PublicSiteConfig {
+    pub wwwroot: String,
+    pub httpswwwroot: String,
+    pub sitename: String,
+    pub typeoflogin: Option<u8>,
+    pub launchurl: Option<String>,
+    pub enablewebservices: Option<u8>,
+    pub enablemobilewebservice: Option<u8>,
+    pub identityproviders: Vec<IdentityProvider>,
+}
+
+impl PublicSiteConfig {
+    pub fn canonical_base_url(&self) -> Option<String> {
+        let candidate = if !self.httpswwwroot.trim().is_empty() {
+            &self.httpswwwroot
+        } else {
+            &self.wwwroot
+        };
+        normalize_base_url(candidate).ok()
+    }
+
+    pub fn prefers_password_login(&self) -> bool {
+        self.typeoflogin == Some(1) && self.identityproviders.is_empty()
+    }
+
+    pub fn mobile_webservices_disabled(&self) -> bool {
+        self.enablewebservices == Some(0) || self.enablemobilewebservice == Some(0)
+    }
+}
+
+pub async fn fetch_public_config(base_url: &str) -> Result<PublicSiteConfig, MoodleError> {
+    let base_url = normalize_base_url(base_url)?;
+    let http = Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(MoodleError::Http)?;
+    let endpoint = format!("{base_url}/lib/ajax/service.php");
+    let body = serde_json::json!([{
+        "index": 0,
+        "methodname": "tool_mobile_get_public_config",
+        "args": {}
+    }]);
+
+    let response = http
+        .post(&endpoint)
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|err| MoodleError::Decode(err.to_string()))?;
+
+    parse_public_config_response(&value)
+}
+
+fn parse_public_config_response(
+    value: &serde_json::Value,
+) -> Result<PublicSiteConfig, MoodleError> {
+    let item = value
+        .as_array()
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| MoodleError::Decode("expected JSON array from service.php".into()))?;
+
+    if item.get("error").and_then(|v| v.as_bool()) == Some(true) {
+        let exception = item.get("exception").and_then(|v| v.as_object());
+        let errorcode = exception
+            .and_then(|obj| obj.get("errorcode"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let message = exception
+            .and_then(|obj| obj.get("message"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("message").and_then(|v| v.as_str()))
+            .unwrap_or("failed to fetch Moodle public config")
+            .to_owned();
+        return Err(MoodleError::Api { errorcode, message });
+    }
+
+    let data = item.get("data").ok_or_else(|| {
+        MoodleError::Decode("missing data field in public config response".into())
+    })?;
+    serde_json::from_value(data.clone()).map_err(|err| MoodleError::Decode(err.to_string()))
+}
+
 pub fn normalize_base_url(raw: &str) -> Result<String, MoodleError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1089,6 +1188,19 @@ pub fn normalize_base_url(raw: &str) -> Result<String, MoodleError> {
 }
 
 pub fn generate_passport() -> String {
+    #[cfg(unix)]
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        let mut bytes = [0u8; 16];
+        if file.read_exact(&mut bytes).is_ok() {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                use fmt::Write as _;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            return hex;
+        }
+    }
+
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1097,15 +1209,54 @@ pub fn generate_passport() -> String {
     format!("{nanos}{pid}")
 }
 
-pub fn build_sso_launch_url(base_url: &str, passport: &str) -> Result<String, MoodleError> {
-    let base_url = normalize_base_url(base_url)?;
-    let mut url = Url::parse(&format!("{base_url}/admin/tool/mobile/launch.php"))
-        .map_err(|err| MoodleError::InvalidUrl(err.to_string()))?;
+fn is_valid_urlscheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+pub fn build_sso_launch_url_with_options(
+    base_url: &str,
+    launch_url: Option<&str>,
+    passport: &str,
+    urlscheme: &str,
+) -> Result<String, MoodleError> {
+    if !is_valid_urlscheme(urlscheme) {
+        return Err(MoodleError::InvalidUrl(format!(
+            "invalid urlscheme '{urlscheme}'"
+        )));
+    }
+
+    let mut url = if let Some(raw_launch) = launch_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed =
+            Url::parse(raw_launch).map_err(|err| MoodleError::InvalidUrl(err.to_string()))?;
+        match parsed.scheme() {
+            "http" | "https" if parsed.host_str().is_some() => parsed,
+            _ => {
+                return Err(MoodleError::InvalidUrl(format!(
+                    "invalid launch URL '{raw_launch}'"
+                )));
+            }
+        }
+    } else {
+        let base_url = normalize_base_url(base_url)?;
+        Url::parse(&format!("{base_url}/admin/tool/mobile/launch.php"))
+            .map_err(|err| MoodleError::InvalidUrl(err.to_string()))?
+    };
+
     url.query_pairs_mut()
         .append_pair("service", MOBILE_SERVICE)
         .append_pair("passport", passport)
-        .append_pair("urlscheme", "moodlemobile");
+        .append_pair("urlscheme", urlscheme);
     Ok(url.into())
+}
+
+#[cfg(test)]
+pub fn build_sso_launch_url(base_url: &str, passport: &str) -> Result<String, MoodleError> {
+    build_sso_launch_url_with_options(base_url, None, passport, DEFAULT_SSO_URL_SCHEME)
 }
 
 pub fn parse_token_input(raw: &str) -> Result<ParsedToken, MoodleError> {
@@ -1115,7 +1266,14 @@ pub fn parse_token_input(raw: &str) -> Result<ParsedToken, MoodleError> {
     }
 
     if let Some(encoded) = extract_mobile_token_payload(trimmed) {
-        return decode_mobile_token_payload(&encoded);
+        return decode_mobile_token_payload(&encoded).or_else(|err| {
+            let without_trailing = encoded.trim_end_matches('/');
+            if without_trailing.len() < encoded.len() {
+                decode_mobile_token_payload(without_trailing)
+            } else {
+                Err(err)
+            }
+        });
     }
 
     // If the user pasted just the base64 payload directly, try decoding it as signature:::wstoken.
@@ -1133,7 +1291,7 @@ pub fn parse_token_input(raw: &str) -> Result<ParsedToken, MoodleError> {
     }
 
     Err(MoodleError::InvalidToken(
-        "expected a moodlemobile://token=... URL or a raw wstoken".into(),
+        "expected a noodle://token=... or moodlemobile://token=... URL, or a raw wstoken".into(),
     ))
 }
 
@@ -1291,6 +1449,20 @@ mod tests {
         let parsed = parse_token_input(&format!("moodlemobile://token={encoded}")).unwrap();
         assert_eq!(parsed.wstoken, "tok123");
 
+        let noodle_parsed = parse_token_input(&format!("noodle://token={encoded}")).unwrap();
+        assert_eq!(noodle_parsed.wstoken, "tok123");
+
+        // Browser-normalized authority URLs may append a trailing slash.
+        let with_slash = parse_token_input(&format!("noodle://token={encoded}/")).unwrap();
+        assert_eq!(with_slash.wstoken, "tok123");
+
+        // Base64 containing '/' in the middle (`???` encodes to `Pz8/`).
+        let with_inner_slash = STANDARD.encode("???:::tok_slash");
+        assert!(with_inner_slash.contains('/'));
+        let inner_slash_parsed =
+            parse_token_input(&format!("noodle://token={with_inner_slash}/")).unwrap();
+        assert_eq!(inner_slash_parsed.wstoken, "tok_slash");
+
         let raw = parse_token_input("0123456789abcdef0123456789abcdef").unwrap();
         assert_eq!(raw.wstoken, "0123456789abcdef0123456789abcdef");
         assert_eq!(raw.privatetoken, None);
@@ -1301,8 +1473,95 @@ mod tests {
         let url = build_sso_launch_url("skos.ii.uni.wroc.pl", "42").unwrap();
         assert_eq!(
             url,
-            "https://skos.ii.uni.wroc.pl/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=42&urlscheme=moodlemobile"
+            "https://skos.ii.uni.wroc.pl/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport=42&urlscheme=noodle"
         );
+    }
+
+    #[test]
+    fn build_sso_launch_url_with_options_supports_custom_launch_and_validates_scheme() {
+        let custom = build_sso_launch_url_with_options(
+            "skos.ii.uni.wroc.pl",
+            Some("https://skos.ii.uni.wroc.pl/custom/launch.php"),
+            "abc",
+            "moodlemobile",
+        )
+        .unwrap();
+        assert_eq!(
+            custom,
+            "https://skos.ii.uni.wroc.pl/custom/launch.php?service=moodle_mobile_app&passport=abc&urlscheme=moodlemobile"
+        );
+
+        assert!(
+            build_sso_launch_url_with_options("skos.ii.uni.wroc.pl", None, "abc", "123bad")
+                .is_err()
+        );
+        assert!(
+            build_sso_launch_url_with_options("skos.ii.uni.wroc.pl", None, "abc", "bad_scheme")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_public_config_response_handles_sso_password_disabled_and_errors() {
+        let sso_json = serde_json::json!([{
+            "error": false,
+            "data": {
+                "wwwroot": "https://skos.ii.uni.wroc.pl",
+                "httpswwwroot": "https://skos.ii.uni.wroc.pl",
+                "sitename": "SKOS",
+                "enablewebservices": 1,
+                "enablemobilewebservice": 1,
+                "typeoflogin": 3,
+                "launchurl": "https://skos.ii.uni.wroc.pl/admin/tool/mobile/launch.php",
+                "identityproviders": [{
+                    "name": "CAS",
+                    "url": "https://skos.ii.uni.wroc.pl/login/index.php?authCASattras=CASattras"
+                }]
+            }
+        }]);
+        let sso_cfg = parse_public_config_response(&sso_json).unwrap();
+        assert_eq!(
+            sso_cfg.canonical_base_url().as_deref(),
+            Some("https://skos.ii.uni.wroc.pl")
+        );
+        assert!(!sso_cfg.prefers_password_login());
+        assert!(!sso_cfg.mobile_webservices_disabled());
+
+        let pw_json = serde_json::json!([{
+            "error": false,
+            "data": {
+                "wwwroot": "https://moodle.example.edu",
+                "typeoflogin": 1,
+                "enablewebservices": 1,
+                "enablemobilewebservice": 1,
+                "identityproviders": []
+            }
+        }]);
+        let pw_cfg = parse_public_config_response(&pw_json).unwrap();
+        assert!(pw_cfg.prefers_password_login());
+
+        let disabled_json = serde_json::json!([{
+            "error": false,
+            "data": {
+                "wwwroot": "https://moodle.example.edu",
+                "enablewebservices": 1,
+                "enablemobilewebservice": 0
+            }
+        }]);
+        let disabled_cfg = parse_public_config_response(&disabled_json).unwrap();
+        assert!(disabled_cfg.mobile_webservices_disabled());
+
+        let err_json = serde_json::json!([{
+            "error": true,
+            "exception": {
+                "errorcode": "servicenotavailable",
+                "message": "Web services not available"
+            }
+        }]);
+        assert!(matches!(
+            parse_public_config_response(&err_json),
+            Err(MoodleError::Api { errorcode, .. }) if errorcode == "servicenotavailable"
+        ));
     }
 
     #[test]

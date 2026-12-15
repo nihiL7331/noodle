@@ -18,6 +18,42 @@ pub fn session_path() -> Option<PathBuf> {
     data_dir().map(|dir| dir.join("session.json"))
 }
 
+pub fn applications_dir() -> Option<PathBuf> {
+    applications_dir_with(
+        env_path("XDG_DATA_HOME").as_deref(),
+        env_path("HOME").as_deref(),
+    )
+}
+
+pub fn auth_socket_path() -> Option<PathBuf> {
+    auth_socket_path_with(
+        env_path("XDG_RUNTIME_DIR").as_deref(),
+        env_path("XDG_DATA_HOME").as_deref(),
+        env_path("HOME").as_deref(),
+    )
+}
+
+fn applications_dir_with(xdg_data_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+    xdg_data_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".local/share")))
+        .map(|dir| dir.join("applications"))
+}
+
+fn auth_socket_path_with(
+    xdg_runtime_dir: Option<&Path>,
+    xdg_data_home: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(runtime_dir) = xdg_runtime_dir {
+        return Some(runtime_dir.join(APP_NAME).join("auth-callback.sock"));
+    }
+    xdg_data_home
+        .map(Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".local/share")))
+        .map(|dir| dir.join(APP_NAME).join("auth-callback.sock"))
+}
+
 pub fn cache_dir() -> Option<PathBuf> {
     xdg_dir("XDG_CACHE_HOME", ".cache").map(|dir| dir.join(APP_NAME))
 }
@@ -109,5 +145,45 @@ mod tests {
         }
         write_atomic(&target, b"second", true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"second");
+    }
+
+    #[test]
+    fn applications_dir_uses_xdg_data_home_or_home_fallback() {
+        assert_eq!(
+            applications_dir_with(Some(Path::new("/custom/data")), Some(Path::new("/home/u"))),
+            Some(PathBuf::from("/custom/data/applications"))
+        );
+        assert_eq!(
+            applications_dir_with(None, Some(Path::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/share/applications"))
+        );
+        assert_eq!(applications_dir_with(None, None), None);
+    }
+
+    #[test]
+    fn auth_socket_path_prefers_runtime_dir_then_data_dir() {
+        assert_eq!(
+            auth_socket_path_with(
+                Some(Path::new("/run/user/1000")),
+                Some(Path::new("/custom/data")),
+                Some(Path::new("/home/u"))
+            ),
+            Some(PathBuf::from("/run/user/1000/noodle/auth-callback.sock"))
+        );
+        assert_eq!(
+            auth_socket_path_with(
+                None,
+                Some(Path::new("/custom/data")),
+                Some(Path::new("/home/u"))
+            ),
+            Some(PathBuf::from("/custom/data/noodle/auth-callback.sock"))
+        );
+        assert_eq!(
+            auth_socket_path_with(None, None, Some(Path::new("/home/u"))),
+            Some(PathBuf::from(
+                "/home/u/.local/share/noodle/auth-callback.sock"
+            ))
+        );
+        assert_eq!(auth_socket_path_with(None, None, None), None);
     }
 }

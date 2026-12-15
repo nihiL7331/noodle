@@ -47,13 +47,16 @@ noodle --fake
 
 ### 3. Sign in to Moodle
 
-Noodle uses the Moodle Mobile Web Services API (`webservice/rest/server.php`), supporting both **SSO** (Microsoft/Shibboleth/CAS via `admin/tool/mobile/launch.php`) and **username/password** (`login/token.php`):
+Noodle uses the Moodle Mobile Web Services API (`webservice/rest/server.php`), supporting seamless **browser SSO** (Microsoft/Shibboleth/CAS via `admin/tool/mobile/launch.php` with automatic `noodle://` callback) as well as **username/password** (`login/token.php`):
 
 ```sh
-# SSO login (opens launch URL in browser and prompts for moodlemobile://token=... or raw wstoken)
+# Seamless SSO login (registers the noodle:// desktop handler, opens your browser, and finishes automatically)
 noodle auth skos.ii.uni.wroc.pl
 
-# Username/password fallback for non-SSO Moodle instances
+# Manual fallback (if you prefer pasting the moodlemobile://token=... URL or raw wstoken)
+noodle auth skos.ii.uni.wroc.pl --manual
+
+# Username/password fallback for non-SSO Moodle instances (auto-detected when Moodle uses app login)
 noodle auth moodle.example.edu --password
 
 # Verify saved session
@@ -62,6 +65,8 @@ noodle status --verify
 # Remove saved session
 noodle logout
 ```
+
+You can also just run `noodle` directly — if you aren't signed in yet, it starts the sign-in flow automatically and opens the TUI as soon as you authenticate.
 
 ### 4. Launch Noodle
 
