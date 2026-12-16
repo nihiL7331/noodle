@@ -129,8 +129,11 @@ struct AddLocalModal {
 }
 
 struct LinkPickerModal {
+    section_id: u64,
+    section_name: String,
     links: Vec<TextLink>,
     selected: ListState,
+    marked: BTreeSet<usize>,
 }
 
 struct ThemePickerModal {
@@ -1055,9 +1058,9 @@ impl App {
         });
     }
 
-    fn download_dir(&self) -> Result<PathBuf, String> {
+    fn course_download_dir(&self, course: &Course) -> Result<PathBuf, String> {
         self.config
-            .resolved_download_dir()
+            .resolved_course_download_dir(course)
             .map_err(|err| err.to_string())
     }
 
@@ -1076,14 +1079,14 @@ impl App {
         let Some(course) = self.active_course().cloned() else {
             return;
         };
-        let base_dir = match self.download_dir() {
+        let course_dir = match self.course_download_dir(&course) {
             Ok(dir) => dir,
             Err(err) => {
                 self.status = err;
                 return;
             }
         };
-        let dest = downloads::target_path(&base_dir, &course, &section_name, &file);
+        let dest = downloads::target_path_in_dir(&course_dir, &section_name, &file);
 
         // If opening (not explicitly forcing download) and already downloaded locally, reuse it!
         if !matches!(open_after, OpenAfter::None) && downloads::is_downloaded(&dest, file.filesize)
@@ -1164,7 +1167,7 @@ impl App {
         let Some(course) = self.active_course().cloned() else {
             return;
         };
-        let base_dir = match self.download_dir() {
+        let course_dir = match self.course_download_dir(&course) {
             Ok(dir) => dir,
             Err(err) => {
                 self.status = err;
@@ -1175,7 +1178,7 @@ impl App {
             self.status = format!(
                 "Demo mode: would download {} files from {label} into {}",
                 jobs.len(),
-                base_dir.display()
+                course_dir.display()
             );
             return;
         };
@@ -1198,7 +1201,7 @@ impl App {
                     total,
                     filename: file.filename.clone(),
                 });
-                let dest = downloads::target_path(&base_dir, &course, &section_name, &file);
+                let dest = downloads::target_path_in_dir(&course_dir, &section_name, &file);
                 match client.download_file(&file.fileurl, &dest).await {
                     Ok(_) => succeeded += 1,
                     Err(_) => failed += 1,
@@ -2207,63 +2210,203 @@ impl App {
         }
     }
 
-    fn open_links(&mut self, links: Vec<TextLink>) {
+    fn open_links(&mut self, section_id: u64, section_name: String, links: Vec<TextLink>) {
         match links.as_slice() {
             [] => self.status = "No links found here".into(),
-            [single] => match downloads::open_with_xdg(&single.url) {
-                Ok(()) => self.status = format!("Opened {}", single.label),
-                Err(err) => self.status = format!("xdg-open failed: {err}"),
-            },
+            [single] if !moodle::is_file_url(&single.url) => {
+                let link = single.clone();
+                self.open_external_url(&link.url, &link.label);
+            }
             _ => {
                 let mut selected = ListState::default();
                 selected.select(Some(0));
-                self.link_picker = Some(LinkPickerModal { links, selected });
+                self.link_picker = Some(LinkPickerModal {
+                    section_id,
+                    section_name,
+                    links,
+                    selected,
+                    marked: BTreeSet::new(),
+                });
             }
         }
     }
 
+    fn open_single_link(
+        &mut self,
+        section_id: u64,
+        section_name: String,
+        url: String,
+        label: String,
+    ) {
+        self.open_links(section_id, section_name, vec![TextLink { label, url }]);
+    }
+
+    fn download_link_file(
+        &mut self,
+        section_id: u64,
+        section_name: String,
+        url: String,
+        label: String,
+    ) {
+        let filename = moodle::filename_from_url(&url);
+        let file = ModuleFile {
+            filename,
+            filepath: String::new(),
+            filesize: 0,
+            fileurl: url,
+            timemodified: None,
+            mimetype: None,
+        };
+        let module = Module {
+            id: 0,
+            instance: None,
+            name: label,
+            kind: ModuleKind::Resource,
+            description: None,
+            url: None,
+            contents: vec![file],
+            page_content: None,
+        };
+        self.open_or_download_file(section_id, section_name, module, 0, OpenAfter::None);
+    }
+
+    fn open_external_url(&mut self, url: &str, label: &str) {
+        let target = match &self.live {
+            Some(live) => live.client.browser_url(url),
+            None => url.to_owned(),
+        };
+        match downloads::open_with_xdg(&target) {
+            Ok(()) => self.status = format!("Opened {label}"),
+            Err(err) => self.status = format!("xdg-open failed: {err}"),
+        }
+    }
+
     fn handle_link_picker_key(&mut self, key: KeyEvent) {
+        let Some((section_id, section_name)) = self
+            .link_picker
+            .as_ref()
+            .map(|picker| (picker.section_id, picker.section_name.clone()))
+        else {
+            return;
+        };
         let Some(picker) = &mut self.link_picker else {
             return;
         };
         let count = picker.links.len();
+        let mut open_link: Option<TextLink> = None;
+        let mut download_links: Vec<TextLink> = Vec::new();
+        let mut notice: Option<String> = None;
+        let mut return_early = false;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => {
                 self.link_picker = None;
+                return;
             }
             KeyCode::Up | KeyCode::Char('k') if count > 0 => {
                 let next = picker.selected.selected().unwrap_or(0).saturating_sub(1);
                 picker.selected.select(Some(next));
+                return;
             }
             KeyCode::Down | KeyCode::Char('j') if count > 0 => {
                 let next = (picker.selected.selected().unwrap_or(0) + 1).min(count - 1);
                 picker.selected.select(Some(next));
+                return;
+            }
+            KeyCode::Char(' ') if count > 0 => {
+                let selected = picker.selected.selected().and_then(|idx| {
+                    picker
+                        .links
+                        .get(idx)
+                        .map(|link| (idx, moodle::is_file_url(&link.url)))
+                });
+                if let Some((idx, is_file)) = selected {
+                    if is_file {
+                        if !picker.marked.insert(idx) {
+                            picker.marked.remove(&idx);
+                        }
+                    } else {
+                        notice = Some("Only file links can be selected for download".into());
+                    }
+                }
+                return_early = true;
+            }
+            KeyCode::Char('a') if count > 0 => {
+                let file_indices: Vec<usize> = picker
+                    .links
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, link)| moodle::is_file_url(&link.url))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if file_indices.is_empty() {
+                    notice = Some("No file links here".into());
+                } else if file_indices.iter().all(|idx| picker.marked.contains(idx)) {
+                    picker.marked.clear();
+                } else {
+                    picker.marked.extend(file_indices);
+                }
+                return_early = true;
             }
             KeyCode::Char(ch @ '1'..='9') => {
                 let idx = (ch as usize) - ('1' as usize);
-                if let Some(link) = picker.links.get(idx).cloned() {
-                    self.link_picker = None;
-                    match downloads::open_with_xdg(&link.url) {
-                        Ok(()) => self.status = format!("Opened {}", link.label),
-                        Err(err) => self.status = format!("xdg-open failed: {err}"),
-                    }
-                }
+                open_link = picker.links.get(idx).cloned();
             }
             KeyCode::Enter if count > 0 => {
-                if let Some(link) = picker
+                open_link = picker
+                    .selected
+                    .selected()
+                    .and_then(|idx| picker.links.get(idx))
+                    .cloned();
+            }
+            KeyCode::Char('d') if count > 0 => {
+                if !picker.marked.is_empty() {
+                    download_links = picker
+                        .marked
+                        .iter()
+                        .filter_map(|idx| picker.links.get(*idx).cloned())
+                        .collect();
+                } else if let Some(link) = picker
                     .selected
                     .selected()
                     .and_then(|idx| picker.links.get(idx))
                     .cloned()
                 {
-                    self.link_picker = None;
-                    match downloads::open_with_xdg(&link.url) {
-                        Ok(()) => self.status = format!("Opened {}", link.label),
-                        Err(err) => self.status = format!("xdg-open failed: {err}"),
+                    if moodle::is_file_url(&link.url) {
+                        download_links.push(link);
+                    } else {
+                        notice = Some("Selected entry is a link, not a file".into());
                     }
                 }
             }
+            KeyCode::Char('D') if count > 0 => {
+                download_links = picker
+                    .links
+                    .iter()
+                    .filter(|link| moodle::is_file_url(&link.url))
+                    .cloned()
+                    .collect();
+                if download_links.is_empty() {
+                    notice = Some("No file links here".into());
+                }
+            }
             _ => {}
+        }
+        if return_early {
+            if let Some(notice) = notice {
+                self.status = notice;
+            }
+            return;
+        }
+        if !download_links.is_empty() {
+            self.link_picker = None;
+            for link in download_links {
+                self.download_link_file(section_id, section_name.clone(), link.url, link.label);
+            }
+        } else if let Some(link) = open_link {
+            self.link_picker = None;
+            self.open_external_url(&link.url, &link.label);
+        } else if let Some(notice) = notice {
+            self.status = notice;
         }
     }
 
@@ -2440,67 +2583,70 @@ impl App {
         }
 
         if matches!(self.view, ContentView::TextPreview { .. }) {
-            let (section_id, local_entry_id, path, filename, content) = match &mut self.view {
-                ContentView::TextPreview {
-                    section_id,
-                    local_entry_id,
-                    scroll,
-                    path,
-                    filename,
-                    content,
-                    ..
-                } => match key.code {
-                    KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
-                        if let ContentView::TextPreview {
-                            section_id,
-                            section_name,
-                            module,
-                            selected_file,
-                            ..
-                        } = std::mem::replace(&mut self.view, ContentView::Outline)
-                            && let Some(module) = module
-                        {
-                            self.view = ContentView::Detail {
+            let (section_id, section_name, local_entry_id, path, filename, content) =
+                match &mut self.view {
+                    ContentView::TextPreview {
+                        section_id,
+                        section_name,
+                        local_entry_id,
+                        scroll,
+                        path,
+                        filename,
+                        content,
+                        ..
+                    } => match key.code {
+                        KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                            if let ContentView::TextPreview {
                                 section_id,
                                 section_name,
                                 module,
-                                scroll: 0,
                                 selected_file,
-                                loading_page: false,
-                            };
+                                ..
+                            } = std::mem::replace(&mut self.view, ContentView::Outline)
+                                && let Some(module) = module
+                            {
+                                self.view = ContentView::Detail {
+                                    section_id,
+                                    section_name,
+                                    module,
+                                    scroll: 0,
+                                    selected_file,
+                                    loading_page: false,
+                                };
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        *scroll = scroll.saturating_sub(1);
-                        return;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        *scroll = scroll.saturating_add(1);
-                        return;
-                    }
-                    KeyCode::PageUp => {
-                        *scroll = scroll.saturating_sub(12);
-                        return;
-                    }
-                    KeyCode::PageDown => {
-                        *scroll = scroll.saturating_add(12);
-                        return;
-                    }
-                    _ => (
-                        *section_id,
-                        *local_entry_id,
-                        path.clone(),
-                        filename.clone(),
-                        content.clone(),
-                    ),
-                },
-                _ => return,
-            };
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            *scroll = scroll.saturating_sub(1);
+                            return;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            *scroll = scroll.saturating_add(1);
+                            return;
+                        }
+                        KeyCode::PageUp => {
+                            *scroll = scroll.saturating_sub(12);
+                            return;
+                        }
+                        KeyCode::PageDown => {
+                            *scroll = scroll.saturating_add(12);
+                            return;
+                        }
+                        _ => (
+                            *section_id,
+                            section_name.clone(),
+                            *local_entry_id,
+                            path.clone(),
+                            filename.clone(),
+                            content.clone(),
+                        ),
+                    },
+                    _ => return,
+                };
 
             match key.code {
                 KeyCode::Char('g') | KeyCode::Enter => {
-                    self.open_links(moodle::extract_links(&content));
+                    self.open_links(section_id, section_name, moodle::extract_links(&content));
                 }
                 KeyCode::Char('e') if !path.as_os_str().is_empty() => {
                     self.pending_editor = Some(path);
@@ -2532,43 +2678,51 @@ impl App {
         }
 
         if matches!(self.view, ContentView::ForumDiscussions { .. }) {
-            let (module_id, url, selected_disc) = match &mut self.view {
-                ContentView::ForumDiscussions {
-                    module, selected, ..
-                } => {
-                    let discussions = self
-                        .forum_discussions
-                        .get(&module.id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
-                            self.view = ContentView::Outline;
-                            return;
+            let (module_id, section_id, section_name, module_name, url, selected_disc) =
+                match &mut self.view {
+                    ContentView::ForumDiscussions {
+                        section_id,
+                        section_name,
+                        module,
+                        selected,
+                        ..
+                    } => {
+                        let discussions = self
+                            .forum_discussions
+                            .get(&module.id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                                self.view = ContentView::Outline;
+                                return;
+                            }
+                            KeyCode::Up | KeyCode::Char('k') if !discussions.is_empty() => {
+                                let next = selected.selected().unwrap_or(0).saturating_sub(1);
+                                selected.select(Some(next));
+                                return;
+                            }
+                            KeyCode::Down | KeyCode::Char('j') if !discussions.is_empty() => {
+                                let next = (selected.selected().unwrap_or(0) + 1)
+                                    .min(discussions.len() - 1);
+                                selected.select(Some(next));
+                                return;
+                            }
+                            _ => (
+                                module.id,
+                                *section_id,
+                                section_name.clone(),
+                                module.name.clone(),
+                                module.url.clone(),
+                                selected
+                                    .selected()
+                                    .and_then(|idx| discussions.get(idx))
+                                    .cloned(),
+                            ),
                         }
-                        KeyCode::Up | KeyCode::Char('k') if !discussions.is_empty() => {
-                            let next = selected.selected().unwrap_or(0).saturating_sub(1);
-                            selected.select(Some(next));
-                            return;
-                        }
-                        KeyCode::Down | KeyCode::Char('j') if !discussions.is_empty() => {
-                            let next =
-                                (selected.selected().unwrap_or(0) + 1).min(discussions.len() - 1);
-                            selected.select(Some(next));
-                            return;
-                        }
-                        _ => (
-                            module.id,
-                            module.url.clone(),
-                            selected
-                                .selected()
-                                .and_then(|idx| discussions.get(idx))
-                                .cloned(),
-                        ),
                     }
-                }
-                _ => return,
-            };
+                    _ => return,
+                };
 
             match key.code {
                 KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
@@ -2602,10 +2756,7 @@ impl App {
                 }
                 KeyCode::Char('o') => {
                     if let Some(u) = url {
-                        match downloads::open_with_xdg(&u) {
-                            Ok(()) => self.status = format!("Opened {u}"),
-                            Err(err) => self.status = format!("xdg-open failed: {err}"),
-                        }
+                        self.open_external_url(&u, &module_name);
                     }
                 }
                 KeyCode::Char('r') => {
@@ -2715,7 +2866,11 @@ impl App {
                         combined.push_str(&discussion.message);
                     }
                 }
-                self.open_links(moodle::extract_links(&combined));
+                self.open_links(
+                    section_id,
+                    section_name.clone(),
+                    moodle::extract_links(&combined),
+                );
                 return;
             }
 
@@ -2810,7 +2965,11 @@ impl App {
                         .map(|d| d.intro.as_str())
                         .or(module.description.as_deref())
                         .unwrap_or_default();
-                    self.open_links(moodle::extract_links(text));
+                    self.open_links(
+                        section_id,
+                        section_name.clone(),
+                        moodle::extract_links(text),
+                    );
                 }
                 KeyCode::Char('x') => {
                     self.toggle_module_done(section_id, module.id, &module.name);
@@ -2828,10 +2987,8 @@ impl App {
                             mode,
                         );
                     } else if let Some(url) = &module.url {
-                        match downloads::open_with_xdg(url) {
-                            Ok(()) => self.status = format!("Opened {url}"),
-                            Err(err) => self.status = format!("xdg-open failed: {err}"),
-                        }
+                        let label = module.name.clone();
+                        self.open_single_link(section_id, section_name.clone(), url.clone(), label);
                     }
                 }
                 KeyCode::Char('o') => {
@@ -2846,10 +3003,7 @@ impl App {
                             OpenAfter::XdgOpen,
                         );
                     } else if let Some(url) = &module.url {
-                        match downloads::open_with_xdg(url) {
-                            Ok(()) => self.status = format!("Opened {url}"),
-                            Err(err) => self.status = format!("xdg-open failed: {err}"),
-                        }
+                        self.open_external_url(url, &module.name);
                     }
                 }
                 KeyCode::Char('d') => {
@@ -2938,7 +3092,11 @@ impl App {
                     if let Some(p) = &module.page_content {
                         text.push_str(p);
                     }
-                    self.open_links(moodle::extract_links(&text));
+                    self.open_links(
+                        section_id,
+                        section_name.clone(),
+                        moodle::extract_links(&text),
+                    );
                 }
                 KeyCode::Char('x') => {
                     self.toggle_module_done(section_id, module.id, &module.name);
@@ -2954,10 +3112,8 @@ impl App {
                             mode,
                         );
                     } else if let Some(url) = &module.url {
-                        match downloads::open_with_xdg(url) {
-                            Ok(()) => self.status = format!("Opened {url}"),
-                            Err(err) => self.status = format!("xdg-open failed: {err}"),
-                        }
+                        let label = module.name.clone();
+                        self.open_single_link(section_id, section_name.clone(), url.clone(), label);
                     }
                 }
                 KeyCode::Char('o') => {
@@ -2970,10 +3126,7 @@ impl App {
                             OpenAfter::XdgOpen,
                         );
                     } else if let Some(url) = &module.url {
-                        match downloads::open_with_xdg(url) {
-                            Ok(()) => self.status = format!("Opened {url}"),
-                            Err(err) => self.status = format!("xdg-open failed: {err}"),
-                        }
+                        self.open_external_url(url, &module.name);
                     }
                 }
                 KeyCode::Char('d') => {
@@ -3159,9 +3312,19 @@ impl App {
             }
             KeyCode::Char('g') if count > 0 => {
                 if let Some(row) = self.selected_row.selected().and_then(|idx| rows.get(idx)) {
-                    let links = match row {
-                        OutlineRow::Section { summary, .. } => moodle::extract_links(summary),
-                        OutlineRow::Module { module, .. } => {
+                    let (section_id, section_name, links) = match row {
+                        OutlineRow::Section {
+                            section_id,
+                            name,
+                            summary,
+                            ..
+                        } => (*section_id, name.clone(), moodle::extract_links(summary)),
+                        OutlineRow::Module {
+                            section_id,
+                            section_name,
+                            module,
+                            ..
+                        } => {
                             let mut text = String::new();
                             if let Some(d) = &module.description {
                                 text.push_str(d);
@@ -3180,11 +3343,13 @@ impl App {
                                     url: u.clone(),
                                 });
                             }
-                            found
+                            (*section_id, section_name.clone(), found)
                         }
-                        OutlineRow::LocalFile { .. } => Vec::new(),
+                        OutlineRow::LocalFile {
+                            section_id, entry, ..
+                        } => (*section_id, entry.name.clone(), Vec::new()),
                     };
-                    self.open_links(links);
+                    self.open_links(section_id, section_name, links);
                 }
             }
             KeyCode::Char('v') if count > 0 => {
@@ -3360,10 +3525,8 @@ impl App {
         match module.kind {
             ModuleKind::Url => {
                 if let Some(url) = &module.url {
-                    match downloads::open_with_xdg(url) {
-                        Ok(()) => self.status = format!("Opened {url}"),
-                        Err(err) => self.status = format!("xdg-open failed: {err}"),
-                    }
+                    let label = module.name.clone();
+                    self.open_single_link(section_id, section_name, url.clone(), label);
                 } else {
                     self.status = "Link has no URL".into();
                 }
@@ -3911,7 +4074,9 @@ impl App {
         frame.render_widget(block, area);
 
         let active_course = self.active_course().cloned();
-        let dl_base = self.config.resolved_download_dir().ok();
+        let dl_base = active_course
+            .as_ref()
+            .and_then(|course| self.config.resolved_course_download_dir(course).ok());
         match &mut self.view {
             ContentView::ImagePreview { title, image, .. } => {
                 self.content_area = inner;
@@ -4018,7 +4183,6 @@ impl App {
                     *loading_page,
                     *scroll,
                     *selected_file,
-                    active_course.as_ref(),
                     section_name,
                     dl_base.as_deref(),
                     chrome,
@@ -4095,7 +4259,6 @@ impl App {
                     *loading,
                     *scroll,
                     *selected_file,
-                    active_course.as_ref(),
                     section_name,
                     dl_base.as_deref(),
                     chrome,
@@ -4325,7 +4488,7 @@ impl App {
         } else if self.filter_active {
             "Type to filter   Enter Apply   Esc Clear"
         } else if self.link_picker.is_some() {
-            "↑↓/1-9 Select link   Enter Open   Esc Close"
+            "Space Mark  a All  Enter Open  d Download  D All  Esc Close"
         } else if self.add_local_modal.is_some() {
             "Tab Complete   Enter Confirm   Ctrl+U Clear   Esc Cancel"
         } else if matches!(self.view, ContentView::ImagePreview { .. }) {
@@ -4599,7 +4762,6 @@ fn render_assignment_view(
     loading: bool,
     scroll: u16,
     selected_file: usize,
-    course: Option<&Course>,
     section_name: &str,
     download_base: Option<&Path>,
     chrome: Chrome,
@@ -4723,7 +4885,6 @@ fn render_assignment_view(
                 lines.push(render_file_row(
                     file,
                     file_idx == selected_file,
-                    course,
                     section_name,
                     download_base,
                     row_width,
@@ -4743,7 +4904,6 @@ fn render_assignment_view(
                 lines.push(render_file_row(
                     file,
                     file_idx == selected_file,
-                    course,
                     section_name,
                     download_base,
                     row_width,
@@ -4773,7 +4933,6 @@ fn render_assignment_view(
 fn render_file_row(
     file: &ModuleFile,
     is_selected: bool,
-    course: Option<&Course>,
     section_name: &str,
     download_base: Option<&Path>,
     row_width: usize,
@@ -4790,8 +4949,8 @@ fn render_file_row(
     } else {
         file.filepath.clone()
     };
-    let is_local = course.zip(download_base).is_some_and(|(c, base)| {
-        let p = downloads::target_path(base, c, section_name, file);
+    let is_local = download_base.is_some_and(|base| {
+        let p = downloads::target_path_in_dir(base, section_name, file);
         downloads::is_downloaded(&p, file.filesize)
     });
     let right_meta = if is_local {
@@ -4827,7 +4986,6 @@ fn render_module_detail(
     loading_page: bool,
     scroll: u16,
     selected_file: usize,
-    course: Option<&Course>,
     section_name: &str,
     download_base: Option<&Path>,
     chrome: Chrome,
@@ -4914,8 +5072,8 @@ fn render_module_detail(
             } else {
                 file.filepath.clone()
             };
-            let is_local = course.zip(download_base).is_some_and(|(c, base)| {
-                let p = downloads::target_path(base, c, section_name, file);
+            let is_local = download_base.is_some_and(|base| {
+                let p = downloads::target_path_in_dir(base, section_name, file);
                 downloads::is_downloaded(&p, file.filesize)
             });
             let right_meta = if is_local {
@@ -5277,7 +5435,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, chrome: Chrome) {
         ),
         ("  o", "Open file or activity externally via xdg-open"),
         ("  i", "Open section description reader"),
-        ("  g", "Open hyperlinks in description, page, post, or task"),
+        (
+            "  g",
+            "Open links / download file links in description, page, post, task",
+        ),
         ("  u", "Show upcoming assignment deadlines across courses"),
         ("Local Study Tools", ""),
         ("  x", "Mark / unmark entry or entire week as done"),
@@ -5302,7 +5463,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, chrome: Chrome) {
         ("  r / H", "Force refresh Moodle / toggle archived courses"),
         (
             "  t / ? / q",
-            "Theme & download settings / this help / quit",
+            "Theme, app & course directory settings / this help / quit",
         ),
     ];
 
@@ -5418,7 +5579,7 @@ fn render_link_picker_modal(
     );
     frame.render_widget(Clear, popup);
 
-    let title = format!(" Open link ({}) ", picker.links.len());
+    let title = format!(" Open link or file ({}) ", picker.links.len());
     let block = Block::bordered()
         .title(title)
         .style(chrome.panel())
@@ -5440,6 +5601,18 @@ fn render_link_picker_modal(
             } else {
                 "  ".to_owned()
             };
+            let is_file = moodle::is_file_url(&link.url);
+            let kind = if is_file { "FILE" } else { "LINK" };
+            let kind_color = if is_file { chrome.accent } else { chrome.muted };
+            let marker = if is_file {
+                if picker.marked.contains(&idx) {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            } else {
+                "    "
+            };
             let right_url = if link.label == link.url {
                 String::new()
             } else {
@@ -5448,6 +5621,8 @@ fn render_link_picker_modal(
             let line = right_aligned_line(
                 vec![
                     Span::styled(num, Style::new().fg(chrome.muted)),
+                    Span::styled(marker, Style::new().fg(kind_color)),
+                    Span::styled(format!("[{kind}] "), Style::new().fg(kind_color)),
                     Span::styled(
                         link.label.clone(),
                         Style::new()
@@ -5468,7 +5643,7 @@ fn render_link_picker_modal(
     frame.render_stateful_widget(list, list_rect, &mut picker.selected);
 
     frame.render_widget(
-        Paragraph::new("↑↓ / 1-9 Select   Enter Open in browser   Esc Close")
+        Paragraph::new("Space Mark  a All  Enter Open  d Download  D All  Esc Close")
             .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
         help_rect,
     );

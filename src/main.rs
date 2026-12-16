@@ -17,6 +17,7 @@ mod tui;
 use std::{
     env,
     io::{self, IsTerminal, Write},
+    path::PathBuf,
     process::{Command, ExitCode, Stdio},
     time::Duration,
 };
@@ -33,7 +34,9 @@ USAGE:
     noodle auth [URL] [OPTIONS]         Sign in to a Moodle instance
     noodle status [--verify]            Show current session and config status
     noodle logout                       Remove saved Moodle session
-    noodle config download-dir [PATH]   Show or set the download directory
+    noodle config download-dir [PATH]   Show or set the app-wide download directory
+    noodle config course-dir <COURSE> [PATH]
+                                        Show or set a per-course download directory
     noodle preview <IMAGE>              Preview a local image in the terminal
     noodle --help | --version
 
@@ -43,7 +46,7 @@ AUTH OPTIONS:
     --no-browser     Print the SSO launch URL without opening a browser
 
 CONFIG OPTIONS:
-    --reset          Reset download-dir back to the default path
+    --reset          Reset a download directory back to its default path
 ";
 
 #[tokio::main]
@@ -419,7 +422,10 @@ fn run_logout(args: &[String]) -> Result<(), String> {
 
 fn run_config(args: &[String]) -> Result<(), String> {
     let Some(setting) = args.first().map(String::as_str) else {
-        return Err("usage: noodle config download-dir [PATH | --reset]".into());
+        return Err(
+            "usage: noodle config download-dir [PATH | --reset] | course-dir <COURSE> [PATH | --reset]"
+                .into(),
+        );
     };
 
     match setting {
@@ -438,7 +444,7 @@ fn run_config(args: &[String]) -> Result<(), String> {
                     let resolved = config
                         .resolved_download_dir()
                         .map_err(|err| err.to_string())?;
-                    println!("Reset download directory to {}", resolved.display());
+                    println!("Reset app download directory to {}", resolved.display());
                 }
                 Some(path) => {
                     config.download_dir = Some(path.to_owned());
@@ -446,15 +452,97 @@ fn run_config(args: &[String]) -> Result<(), String> {
                     let resolved = config
                         .resolved_download_dir()
                         .map_err(|err| err.to_string())?;
-                    println!("Set download directory to {}", resolved.display());
+                    println!("Set app download directory to {}", resolved.display());
+                }
+            }
+            Ok(())
+        }
+        "course-dir" => {
+            let Some(spec) = args.get(1).map(String::as_str) else {
+                return Err("usage: noodle config course-dir <COURSE> [PATH | --reset]".into());
+            };
+            let (course_id, label) = resolve_course_spec(spec)?;
+            let default_course_dir = |config: &Config| -> Result<PathBuf, String> {
+                let base = config
+                    .resolved_download_dir()
+                    .map_err(|err| err.to_string())?;
+                let folder = label
+                    .clone()
+                    .unwrap_or_else(|| format!("course-{course_id}"));
+                Ok(base.join(downloads::sanitize_segment(&folder)))
+            };
+            let mut config = Config::load().map_err(|err| err.to_string())?;
+            let course_label = label
+                .as_deref()
+                .map(|name| format!("{name} (#{course_id})"))
+                .unwrap_or_else(|| format!("#{course_id}"));
+            match args.get(2).map(String::as_str) {
+                None => {
+                    if let Some(custom) = config.course_download_dir_override(course_id) {
+                        println!("{}", paths::expand_tilde(custom).display());
+                    } else {
+                        println!("{}", default_course_dir(&config)?.display());
+                    }
+                }
+                Some("--reset") => {
+                    config.set_course_download_dir(course_id, None);
+                    config.save().map_err(|err| err.to_string())?;
+                    let resolved = default_course_dir(&config)?;
+                    println!(
+                        "Reset course directory for {course_label} to {}",
+                        resolved.display()
+                    );
+                }
+                Some(path) => {
+                    config.set_course_download_dir(course_id, Some(path));
+                    config.save().map_err(|err| err.to_string())?;
+                    println!(
+                        "Set course directory for {course_label} to {}",
+                        paths::expand_tilde(path).display()
+                    );
                 }
             }
             Ok(())
         }
         other => Err(format!(
-            "unknown config key '{other}' (supported: download-dir)"
+            "unknown config key '{other}' (supported: download-dir, course-dir)"
         )),
     }
+}
+
+fn resolve_course_spec(spec: &str) -> Result<(u64, Option<String>), String> {
+    if let Ok(id) = spec.parse::<u64>() {
+        let label = Session::load()
+            .ok()
+            .flatten()
+            .and_then(|session| {
+                let cache = cache::DiskCache::load(&session.base_url, session.user_id);
+                cache
+                    .courses
+                    .into_iter()
+                    .find(|course| course.id == id)
+                    .map(|course| course.shortname)
+            })
+            .filter(|name| !name.trim().is_empty());
+        return Ok((id, label));
+    }
+    let Some(session) = Session::load().map_err(|err| err.to_string())? else {
+        return Err("sign in with `noodle auth` first to look up courses by shortname".into());
+    };
+    let disk = cache::DiskCache::load(&session.base_url, session.user_id);
+    let course = disk
+        .courses
+        .iter()
+        .find(|course| {
+            course.shortname.eq_ignore_ascii_case(spec)
+                || course.fullname.eq_ignore_ascii_case(spec)
+        })
+        .ok_or_else(|| {
+            format!(
+                "course '{spec}' not found in cache (use a numeric course id or launch Noodle to refresh)"
+            )
+        })?;
+    Ok((course.id, Some(course.shortname.clone())))
 }
 
 fn prompt_line(prompt: &str) -> Result<String, String> {
