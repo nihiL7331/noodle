@@ -178,14 +178,35 @@ impl MoodleClient {
         Ok(parse_sections(raw))
     }
 
+    fn is_moodle_site_url(&self, url: &Url) -> bool {
+        let Ok(base) = Url::parse(&self.base_url) else {
+            return false;
+        };
+        if base.scheme() != url.scheme()
+            || base.host_str() != url.host_str()
+            || base.port_or_known_default() != url.port_or_known_default()
+        {
+            return false;
+        }
+        let base_path = base.path().trim_end_matches('/');
+        base_path.is_empty()
+            || url.path() == base_path
+            || url.path().starts_with(&format!("{base_path}/"))
+    }
+
     pub fn authenticated_url(&self, raw_url: &str) -> Result<String, MoodleError> {
         let mut parsed =
             Url::parse(raw_url).map_err(|err| MoodleError::InvalidUrl(err.to_string()))?;
         let has_token = parsed.query_pairs().any(|(k, _)| k == "token");
-        if !has_token {
+        if self.is_moodle_site_url(&parsed) && !has_token {
             parsed.query_pairs_mut().append_pair("token", &self.wstoken);
         }
         Ok(parsed.into())
+    }
+
+    pub fn browser_url(&self, raw_url: &str) -> String {
+        self.authenticated_url(raw_url)
+            .unwrap_or_else(|_| raw_url.to_owned())
     }
 
     pub async fn download_file(&self, fileurl: &str, dest: &Path) -> Result<PathBuf, MoodleError> {
@@ -946,6 +967,76 @@ pub struct TextLink {
     pub url: String,
 }
 
+const FILE_EXTENSIONS: &[&str] = &[
+    "pdf", "doc", "docx", "ppt", "pptx", "xls", "xlsx", "odt", "ods", "odp", "rtf", "zip", "tar",
+    "gz", "tgz", "bz2", "xz", "7z", "rar", "txt", "md", "csv", "tsv", "json", "xml", "yaml", "yml",
+    "toml", "typ", "tex", "rst", "ipynb", "rs", "c", "h", "cc", "cpp", "hpp", "py", "ml", "mli",
+    "hs", "java", "js", "ts", "tsx", "jsx", "sh", "sql", "css", "png", "jpg", "jpeg", "gif",
+    "webp", "svg", "bmp", "ico", "mp3", "wav", "ogg", "flac", "m4a", "mp4", "mov", "avi", "mkv",
+    "webm", "epub", "mobi",
+];
+
+pub fn is_file_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let path = parsed.path().to_ascii_lowercase();
+    if path.contains("pluginfile.php") || path.contains("draftfile.php") {
+        return true;
+    }
+    if parsed.query_pairs().any(|(key, value)| {
+        key.eq_ignore_ascii_case("forcedownload")
+            && (value == "1" || value.eq_ignore_ascii_case("true"))
+    }) {
+        return true;
+    }
+    let Some(filename) = path.rsplit('/').find(|segment| !segment.is_empty()) else {
+        return false;
+    };
+    let Some((_, extension)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    FILE_EXTENSIONS.contains(&extension)
+}
+
+pub fn filename_from_url(raw_url: &str) -> String {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return "download".to_owned();
+    };
+    let mut candidate = parsed
+        .path_segments()
+        .and_then(|segments| segments.filter(|s| !s.is_empty()).next_back())
+        .map(percent_decode)
+        .unwrap_or_default();
+    let lower = candidate.to_ascii_lowercase();
+    if candidate.is_empty()
+        || matches!(
+            lower.as_str(),
+            "pluginfile.php" | "draftfile.php" | "tokenpluginfile.php" | "view.php"
+        )
+    {
+        if let Some(from_query) = parsed.query_pairs().find_map(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            (key == "file" || key == "filename").then(|| value.into_owned())
+        }) && let Some(name) = from_query.rsplit(['/', '\\']).find(|s| !s.is_empty())
+        {
+            candidate = name.to_owned();
+        }
+    }
+    if matches!(
+        candidate.to_ascii_lowercase().as_str(),
+        "pluginfile.php" | "draftfile.php" | "tokenpluginfile.php" | "view.php"
+    ) {
+        candidate.clear();
+    }
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "download".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 pub fn extract_links(text: &str) -> Vec<TextLink> {
     let mut links: Vec<TextLink> = Vec::new();
     let mut rest = text;
@@ -1416,6 +1507,67 @@ mod tests {
         );
         assert!(normalize_base_url("ftp://example.edu").is_err());
         assert!(normalize_base_url("   ").is_err());
+    }
+
+    #[test]
+    fn authenticated_url_adds_token_only_for_same_moodle_site() {
+        let client = MoodleClient::new("https://moodle.example.edu", "secret").unwrap();
+        assert_eq!(
+            client
+                .authenticated_url(
+                    "https://moodle.example.edu/webservice/pluginfile.php/1/mod_page/content/0/a.pdf"
+                )
+                .unwrap(),
+            "https://moodle.example.edu/webservice/pluginfile.php/1/mod_page/content/0/a.pdf?token=secret"
+        );
+        assert_eq!(
+            client
+                .authenticated_url("https://moodle.example.edu/a.pdf?token=existing")
+                .unwrap(),
+            "https://moodle.example.edu/a.pdf?token=existing"
+        );
+        assert_eq!(
+            client
+                .authenticated_url("https://other.example.edu/a.pdf")
+                .unwrap(),
+            "https://other.example.edu/a.pdf"
+        );
+        assert_eq!(
+            client
+                .authenticated_url("https://moodle.example.edu.evil.test/a.pdf")
+                .unwrap(),
+            "https://moodle.example.edu.evil.test/a.pdf"
+        );
+    }
+
+    #[test]
+    fn detects_file_links_and_extracts_filename() {
+        assert!(is_file_url(
+            "https://moodle.local/webservice/pluginfile.php/1/mod_page/content/0/slides.pdf?token=x"
+        ));
+        assert!(is_file_url(
+            "https://moodle.local/pluginfile.php/1/mod_forum/attachment/1/notes"
+        ));
+        assert!(is_file_url("https://example.edu/files/archive.zip"));
+        assert!(!is_file_url("https://example.edu/slides?a=1&b=2"));
+        assert!(!is_file_url("https://example.edu/page.html"));
+
+        assert_eq!(
+            filename_from_url(
+                "https://moodle.local/webservice/pluginfile.php/1/mod_page/content/0/Lecture%201.pdf?token=x"
+            ),
+            "Lecture 1.pdf"
+        );
+        assert_eq!(
+            filename_from_url(
+                "https://moodle.local/webservice/pluginfile.php?file=%2F1%2Fmod_page%2Fcontent%2F0%2Fslides.pdf&token=x"
+            ),
+            "slides.pdf"
+        );
+        assert_eq!(
+            filename_from_url("https://example.edu/download"),
+            "download"
+        );
     }
 
     #[test]
