@@ -133,6 +133,7 @@ struct LinkPickerModal {
     section_name: String,
     links: Vec<TextLink>,
     selected: ListState,
+    marked: BTreeSet<usize>,
 }
 
 struct ThemePickerModal {
@@ -2212,9 +2213,9 @@ impl App {
     fn open_links(&mut self, section_id: u64, section_name: String, links: Vec<TextLink>) {
         match links.as_slice() {
             [] => self.status = "No links found here".into(),
-            [single] => {
+            [single] if !moodle::is_file_url(&single.url) => {
                 let link = single.clone();
-                self.open_url_action(section_id, section_name, link.url, link.label);
+                self.open_external_url(&link.url, &link.label);
             }
             _ => {
                 let mut selected = ListState::default();
@@ -2224,23 +2225,20 @@ impl App {
                     section_name,
                     links,
                     selected,
+                    marked: BTreeSet::new(),
                 });
             }
         }
     }
 
-    fn open_url_action(
+    fn open_single_link(
         &mut self,
         section_id: u64,
         section_name: String,
         url: String,
         label: String,
     ) {
-        if moodle::is_file_url(&url) {
-            self.download_link_file(section_id, section_name, url, label);
-        } else {
-            self.open_external_url(&url, &label);
-        }
+        self.open_links(section_id, section_name, vec![TextLink { label, url }]);
     }
 
     fn download_link_file(
@@ -2295,7 +2293,10 @@ impl App {
             return;
         };
         let count = picker.links.len();
-        let mut chosen: Option<TextLink> = None;
+        let mut open_link: Option<TextLink> = None;
+        let mut download_links: Vec<TextLink> = Vec::new();
+        let mut notice: Option<String> = None;
+        let mut return_early = false;
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => {
                 self.link_picker = None;
@@ -2311,22 +2312,101 @@ impl App {
                 picker.selected.select(Some(next));
                 return;
             }
+            KeyCode::Char(' ') if count > 0 => {
+                let selected = picker.selected.selected().and_then(|idx| {
+                    picker
+                        .links
+                        .get(idx)
+                        .map(|link| (idx, moodle::is_file_url(&link.url)))
+                });
+                if let Some((idx, is_file)) = selected {
+                    if is_file {
+                        if !picker.marked.insert(idx) {
+                            picker.marked.remove(&idx);
+                        }
+                    } else {
+                        notice = Some("Only file links can be selected for download".into());
+                    }
+                }
+                return_early = true;
+            }
+            KeyCode::Char('a') if count > 0 => {
+                let file_indices: Vec<usize> = picker
+                    .links
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, link)| moodle::is_file_url(&link.url))
+                    .map(|(idx, _)| idx)
+                    .collect();
+                if file_indices.is_empty() {
+                    notice = Some("No file links here".into());
+                } else if file_indices.iter().all(|idx| picker.marked.contains(idx)) {
+                    picker.marked.clear();
+                } else {
+                    picker.marked.extend(file_indices);
+                }
+                return_early = true;
+            }
             KeyCode::Char(ch @ '1'..='9') => {
                 let idx = (ch as usize) - ('1' as usize);
-                chosen = picker.links.get(idx).cloned();
+                open_link = picker.links.get(idx).cloned();
             }
             KeyCode::Enter if count > 0 => {
-                chosen = picker
+                open_link = picker
                     .selected
                     .selected()
                     .and_then(|idx| picker.links.get(idx))
                     .cloned();
             }
+            KeyCode::Char('d') if count > 0 => {
+                if !picker.marked.is_empty() {
+                    download_links = picker
+                        .marked
+                        .iter()
+                        .filter_map(|idx| picker.links.get(*idx).cloned())
+                        .collect();
+                } else if let Some(link) = picker
+                    .selected
+                    .selected()
+                    .and_then(|idx| picker.links.get(idx))
+                    .cloned()
+                {
+                    if moodle::is_file_url(&link.url) {
+                        download_links.push(link);
+                    } else {
+                        notice = Some("Selected entry is a link, not a file".into());
+                    }
+                }
+            }
+            KeyCode::Char('D') if count > 0 => {
+                download_links = picker
+                    .links
+                    .iter()
+                    .filter(|link| moodle::is_file_url(&link.url))
+                    .cloned()
+                    .collect();
+                if download_links.is_empty() {
+                    notice = Some("No file links here".into());
+                }
+            }
             _ => {}
         }
-        if let Some(link) = chosen {
+        if return_early {
+            if let Some(notice) = notice {
+                self.status = notice;
+            }
+            return;
+        }
+        if !download_links.is_empty() {
             self.link_picker = None;
-            self.open_url_action(section_id, section_name, link.url, link.label);
+            for link in download_links {
+                self.download_link_file(section_id, section_name.clone(), link.url, link.label);
+            }
+        } else if let Some(link) = open_link {
+            self.link_picker = None;
+            self.open_external_url(&link.url, &link.label);
+        } else if let Some(notice) = notice {
+            self.status = notice;
         }
     }
 
@@ -2908,7 +2988,7 @@ impl App {
                         );
                     } else if let Some(url) = &module.url {
                         let label = module.name.clone();
-                        self.open_url_action(section_id, section_name.clone(), url.clone(), label);
+                        self.open_single_link(section_id, section_name.clone(), url.clone(), label);
                     }
                 }
                 KeyCode::Char('o') => {
@@ -3033,7 +3113,7 @@ impl App {
                         );
                     } else if let Some(url) = &module.url {
                         let label = module.name.clone();
-                        self.open_url_action(section_id, section_name.clone(), url.clone(), label);
+                        self.open_single_link(section_id, section_name.clone(), url.clone(), label);
                     }
                 }
                 KeyCode::Char('o') => {
@@ -3446,7 +3526,7 @@ impl App {
             ModuleKind::Url => {
                 if let Some(url) = &module.url {
                     let label = module.name.clone();
-                    self.open_url_action(section_id, section_name, url.clone(), label);
+                    self.open_single_link(section_id, section_name, url.clone(), label);
                 } else {
                     self.status = "Link has no URL".into();
                 }
@@ -4408,7 +4488,7 @@ impl App {
         } else if self.filter_active {
             "Type to filter   Enter Apply   Esc Clear"
         } else if self.link_picker.is_some() {
-            "↑↓/1-9 Select   Enter Open link / Download file   Esc Close"
+            "Space Mark  a All  Enter Open  d Download  D All  Esc Close"
         } else if self.add_local_modal.is_some() {
             "Tab Complete   Enter Confirm   Ctrl+U Clear   Esc Cancel"
         } else if matches!(self.view, ContentView::ImagePreview { .. }) {
@@ -5524,6 +5604,15 @@ fn render_link_picker_modal(
             let is_file = moodle::is_file_url(&link.url);
             let kind = if is_file { "FILE" } else { "LINK" };
             let kind_color = if is_file { chrome.accent } else { chrome.muted };
+            let marker = if is_file {
+                if picker.marked.contains(&idx) {
+                    "[x] "
+                } else {
+                    "[ ] "
+                }
+            } else {
+                "    "
+            };
             let right_url = if link.label == link.url {
                 String::new()
             } else {
@@ -5532,6 +5621,7 @@ fn render_link_picker_modal(
             let line = right_aligned_line(
                 vec![
                     Span::styled(num, Style::new().fg(chrome.muted)),
+                    Span::styled(marker, Style::new().fg(kind_color)),
                     Span::styled(format!("[{kind}] "), Style::new().fg(kind_color)),
                     Span::styled(
                         link.label.clone(),
@@ -5553,7 +5643,7 @@ fn render_link_picker_modal(
     frame.render_stateful_widget(list, list_rect, &mut picker.selected);
 
     frame.render_widget(
-        Paragraph::new("↑↓ / 1-9 Select   Enter Open link / Download file   Esc Close")
+        Paragraph::new("Space Mark  a All  Enter Open  d Download  D All  Esc Close")
             .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
         help_rect,
     );
