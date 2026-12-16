@@ -16,16 +16,23 @@ enum Field {
     DefaultTheme,
     CourseTheme,
     DownloadDir,
+    CourseDownloadDir,
 }
 
 impl Field {
-    const ALL: [Self; 3] = [Self::DefaultTheme, Self::CourseTheme, Self::DownloadDir];
+    const ALL: [Self; 4] = [
+        Self::DefaultTheme,
+        Self::CourseTheme,
+        Self::DownloadDir,
+        Self::CourseDownloadDir,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::DefaultTheme => "Default theme",
             Self::CourseTheme => "This course theme",
-            Self::DownloadDir => "Download directory",
+            Self::DownloadDir => "Default download dir",
+            Self::CourseDownloadDir => "This course dir",
         }
     }
 
@@ -41,6 +48,7 @@ impl Field {
                 None => "No course selected".to_owned(),
             },
             Self::DownloadDir => config.display_download_dir(),
+            Self::CourseDownloadDir => config.display_course_download_dir(course_id),
         }
     }
 }
@@ -51,9 +59,14 @@ pub enum SettingsAction {
     Updated,
 }
 
+struct EditState {
+    field: Field,
+    input: String,
+}
+
 pub struct Settings {
     selected: ListState,
-    editing_download_dir: Option<String>,
+    editing: Option<EditState>,
     status: String,
     list_area: Rect,
     pointer: Option<Position>,
@@ -63,7 +76,7 @@ impl Settings {
     pub fn new() -> Self {
         Self {
             selected: ListState::default().with_selected(Some(0)),
-            editing_download_dir: None,
+            editing: None,
             status: String::new(),
             list_area: Rect::default(),
             pointer: None,
@@ -71,7 +84,7 @@ impl Settings {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.editing_download_dir.is_some()
+        self.editing.is_some()
     }
 
     pub fn key(
@@ -84,31 +97,46 @@ impl Settings {
             return SettingsAction::None;
         }
 
-        if let Some(input) = &mut self.editing_download_dir {
+        if let Some(edit) = &mut self.editing {
             match key.code {
                 KeyCode::Esc => {
-                    self.editing_download_dir = None;
+                    self.editing = None;
                     self.status.clear();
                 }
                 KeyCode::Enter => {
-                    let trimmed = input.trim().to_owned();
-                    config.download_dir = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed)
-                    };
-                    self.editing_download_dir = None;
+                    let field = edit.field;
+                    let input = edit.input.clone();
+                    self.editing = None;
+                    let trimmed = input.trim();
+                    match field {
+                        Field::DownloadDir => {
+                            config.download_dir = if trimmed.is_empty() {
+                                None
+                            } else {
+                                Some(trimmed.to_owned())
+                            };
+                        }
+                        Field::CourseDownloadDir => {
+                            if let Some(id) = course_id {
+                                config.set_course_download_dir(
+                                    id,
+                                    (!trimmed.is_empty()).then_some(trimmed),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                     self.persist(config);
                     return SettingsAction::Updated;
                 }
                 KeyCode::Backspace => {
-                    input.pop();
+                    edit.input.pop();
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    input.clear();
+                    edit.input.clear();
                 }
                 KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    input.push(ch);
+                    edit.input.push(ch);
                 }
                 _ => {}
             }
@@ -140,8 +168,26 @@ impl Settings {
             }
             KeyCode::Enter => match field {
                 Field::DownloadDir => {
-                    self.editing_download_dir = Some(config.display_download_dir());
-                    self.status = "Edit path (leave empty for default), Enter to save".into();
+                    self.editing = Some(EditState {
+                        field,
+                        input: config.display_download_dir(),
+                    });
+                    self.status =
+                        "Edit app default path (leave empty for system default), Enter to save"
+                            .into();
+                }
+                Field::CourseDownloadDir => {
+                    let Some(id) = course_id else {
+                        self.status = "Select a course first to set a per-course directory".into();
+                        return SettingsAction::None;
+                    };
+                    self.editing = Some(EditState {
+                        field,
+                        input: config.course_download_dir_input(id).unwrap_or_default(),
+                    });
+                    self.status =
+                        "Edit course path (leave empty to inherit app default), Enter to save"
+                            .into();
                 }
                 _ => {
                     if self.cycle(field, 1, config, course_id) {
@@ -162,7 +208,7 @@ impl Settings {
     ) -> SettingsAction {
         let pos = Position::new(event.column, event.row);
         self.pointer = Some(pos);
-        if self.editing_download_dir.is_some() || !self.list_area.contains(pos) {
+        if self.editing.is_some() || !self.list_area.contains(pos) {
             return SettingsAction::None;
         }
         match event.kind {
@@ -239,7 +285,7 @@ impl Settings {
                 self.persist(config);
                 true
             }
-            Field::DownloadDir => false,
+            Field::DownloadDir | Field::CourseDownloadDir => false,
         }
     }
 
@@ -258,7 +304,7 @@ impl Settings {
         course_id: Option<u64>,
     ) {
         let chrome = config.chrome(course_id);
-        let popup = centered_rect(area, 68, 12);
+        let popup = centered_rect(area, 68, 14);
         frame.render_widget(Clear, popup);
 
         let block = Block::bordered()
@@ -307,12 +353,20 @@ impl Settings {
             .highlight_style(chrome.selection().add_modifier(Modifier::BOLD));
         frame.render_stateful_widget(list, list_rect, &mut self.selected);
 
-        if let Some(input) = &self.editing_download_dir {
+        if let Some(edit) = &self.editing {
             let line = Line::from(vec![
                 Span::styled("Path: ", Style::new().fg(chrome.accent)),
-                Span::styled(format!("{input}_"), Style::new().fg(chrome.text)),
+                Span::styled(format!("{}_", edit.input), Style::new().fg(chrome.text)),
             ]);
             frame.render_widget(Paragraph::new(line).style(chrome.panel()), edit_rect);
+            if !self.status.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(self.status.as_str())
+                        .style(Style::new().fg(chrome.muted).bg(chrome.panel)),
+                    hint_rect,
+                );
+                return;
+            }
         } else if !self.status.is_empty() {
             frame.render_widget(
                 Paragraph::new(self.status.as_str())
@@ -321,7 +375,7 @@ impl Settings {
             );
         }
 
-        let hint = if self.editing_download_dir.is_some() {
+        let hint = if self.editing.is_some() {
             "Enter Save   Ctrl+U Clear   Esc Cancel"
         } else {
             "↑↓ Select   ←→ Cycle theme   Enter Edit   Esc Close"

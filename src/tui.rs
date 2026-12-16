@@ -1057,9 +1057,9 @@ impl App {
         });
     }
 
-    fn download_dir(&self) -> Result<PathBuf, String> {
+    fn course_download_dir(&self, course: &Course) -> Result<PathBuf, String> {
         self.config
-            .resolved_download_dir()
+            .resolved_course_download_dir(course)
             .map_err(|err| err.to_string())
     }
 
@@ -1078,14 +1078,14 @@ impl App {
         let Some(course) = self.active_course().cloned() else {
             return;
         };
-        let base_dir = match self.download_dir() {
+        let course_dir = match self.course_download_dir(&course) {
             Ok(dir) => dir,
             Err(err) => {
                 self.status = err;
                 return;
             }
         };
-        let dest = downloads::target_path(&base_dir, &course, &section_name, &file);
+        let dest = downloads::target_path_in_dir(&course_dir, &section_name, &file);
 
         // If opening (not explicitly forcing download) and already downloaded locally, reuse it!
         if !matches!(open_after, OpenAfter::None) && downloads::is_downloaded(&dest, file.filesize)
@@ -1166,7 +1166,7 @@ impl App {
         let Some(course) = self.active_course().cloned() else {
             return;
         };
-        let base_dir = match self.download_dir() {
+        let course_dir = match self.course_download_dir(&course) {
             Ok(dir) => dir,
             Err(err) => {
                 self.status = err;
@@ -1177,7 +1177,7 @@ impl App {
             self.status = format!(
                 "Demo mode: would download {} files from {label} into {}",
                 jobs.len(),
-                base_dir.display()
+                course_dir.display()
             );
             return;
         };
@@ -1200,7 +1200,7 @@ impl App {
                     total,
                     filename: file.filename.clone(),
                 });
-                let dest = downloads::target_path(&base_dir, &course, &section_name, &file);
+                let dest = downloads::target_path_in_dir(&course_dir, &section_name, &file);
                 match client.download_file(&file.fileurl, &dest).await {
                     Ok(_) => succeeded += 1,
                     Err(_) => failed += 1,
@@ -2237,32 +2237,45 @@ impl App {
         label: String,
     ) {
         if moodle::is_file_url(&url) {
-            let filename = moodle::filename_from_url(&url);
-            let file = ModuleFile {
-                filename,
-                filepath: String::new(),
-                filesize: 0,
-                fileurl: url,
-                timemodified: None,
-                mimetype: None,
-            };
-            let module = Module {
-                id: 0,
-                instance: None,
-                name: label,
-                kind: ModuleKind::Resource,
-                description: None,
-                url: None,
-                contents: vec![file.clone()],
-                page_content: None,
-            };
-            let mode = Self::preferred_open_mode(&file);
-            self.open_or_download_file(section_id, section_name, module, 0, mode);
-            return;
+            self.download_link_file(section_id, section_name, url, label);
+        } else {
+            self.open_external_url(&url, &label);
         }
+    }
+
+    fn download_link_file(
+        &mut self,
+        section_id: u64,
+        section_name: String,
+        url: String,
+        label: String,
+    ) {
+        let filename = moodle::filename_from_url(&url);
+        let file = ModuleFile {
+            filename,
+            filepath: String::new(),
+            filesize: 0,
+            fileurl: url,
+            timemodified: None,
+            mimetype: None,
+        };
+        let module = Module {
+            id: 0,
+            instance: None,
+            name: label,
+            kind: ModuleKind::Resource,
+            description: None,
+            url: None,
+            contents: vec![file],
+            page_content: None,
+        };
+        self.open_or_download_file(section_id, section_name, module, 0, OpenAfter::None);
+    }
+
+    fn open_external_url(&mut self, url: &str, label: &str) {
         let target = match &self.live {
-            Some(live) => live.client.browser_url(&url),
-            None => url,
+            Some(live) => live.client.browser_url(url),
+            None => url.to_owned(),
         };
         match downloads::open_with_xdg(&target) {
             Ok(()) => self.status = format!("Opened {label}"),
@@ -2663,7 +2676,7 @@ impl App {
                 }
                 KeyCode::Char('o') => {
                     if let Some(u) = url {
-                        self.open_url_action(section_id, section_name, u, module_name);
+                        self.open_external_url(&u, &module_name);
                     }
                 }
                 KeyCode::Char('r') => {
@@ -2910,8 +2923,7 @@ impl App {
                             OpenAfter::XdgOpen,
                         );
                     } else if let Some(url) = &module.url {
-                        let label = module.name.clone();
-                        self.open_url_action(section_id, section_name.clone(), url.clone(), label);
+                        self.open_external_url(url, &module.name);
                     }
                 }
                 KeyCode::Char('d') => {
@@ -3034,8 +3046,7 @@ impl App {
                             OpenAfter::XdgOpen,
                         );
                     } else if let Some(url) = &module.url {
-                        let label = module.name.clone();
-                        self.open_url_action(section_id, section_name.clone(), url.clone(), label);
+                        self.open_external_url(url, &module.name);
                     }
                 }
                 KeyCode::Char('d') => {
@@ -3983,7 +3994,9 @@ impl App {
         frame.render_widget(block, area);
 
         let active_course = self.active_course().cloned();
-        let dl_base = self.config.resolved_download_dir().ok();
+        let dl_base = active_course
+            .as_ref()
+            .and_then(|course| self.config.resolved_course_download_dir(course).ok());
         match &mut self.view {
             ContentView::ImagePreview { title, image, .. } => {
                 self.content_area = inner;
@@ -4090,7 +4103,6 @@ impl App {
                     *loading_page,
                     *scroll,
                     *selected_file,
-                    active_course.as_ref(),
                     section_name,
                     dl_base.as_deref(),
                     chrome,
@@ -4167,7 +4179,6 @@ impl App {
                     *loading,
                     *scroll,
                     *selected_file,
-                    active_course.as_ref(),
                     section_name,
                     dl_base.as_deref(),
                     chrome,
@@ -4397,7 +4408,7 @@ impl App {
         } else if self.filter_active {
             "Type to filter   Enter Apply   Esc Clear"
         } else if self.link_picker.is_some() {
-            "↑↓/1-9 Select link   Enter Open   Esc Close"
+            "↑↓/1-9 Select   Enter Open link / Download file   Esc Close"
         } else if self.add_local_modal.is_some() {
             "Tab Complete   Enter Confirm   Ctrl+U Clear   Esc Cancel"
         } else if matches!(self.view, ContentView::ImagePreview { .. }) {
@@ -4671,7 +4682,6 @@ fn render_assignment_view(
     loading: bool,
     scroll: u16,
     selected_file: usize,
-    course: Option<&Course>,
     section_name: &str,
     download_base: Option<&Path>,
     chrome: Chrome,
@@ -4795,7 +4805,6 @@ fn render_assignment_view(
                 lines.push(render_file_row(
                     file,
                     file_idx == selected_file,
-                    course,
                     section_name,
                     download_base,
                     row_width,
@@ -4815,7 +4824,6 @@ fn render_assignment_view(
                 lines.push(render_file_row(
                     file,
                     file_idx == selected_file,
-                    course,
                     section_name,
                     download_base,
                     row_width,
@@ -4845,7 +4853,6 @@ fn render_assignment_view(
 fn render_file_row(
     file: &ModuleFile,
     is_selected: bool,
-    course: Option<&Course>,
     section_name: &str,
     download_base: Option<&Path>,
     row_width: usize,
@@ -4862,8 +4869,8 @@ fn render_file_row(
     } else {
         file.filepath.clone()
     };
-    let is_local = course.zip(download_base).is_some_and(|(c, base)| {
-        let p = downloads::target_path(base, c, section_name, file);
+    let is_local = download_base.is_some_and(|base| {
+        let p = downloads::target_path_in_dir(base, section_name, file);
         downloads::is_downloaded(&p, file.filesize)
     });
     let right_meta = if is_local {
@@ -4899,7 +4906,6 @@ fn render_module_detail(
     loading_page: bool,
     scroll: u16,
     selected_file: usize,
-    course: Option<&Course>,
     section_name: &str,
     download_base: Option<&Path>,
     chrome: Chrome,
@@ -4986,8 +4992,8 @@ fn render_module_detail(
             } else {
                 file.filepath.clone()
             };
-            let is_local = course.zip(download_base).is_some_and(|(c, base)| {
-                let p = downloads::target_path(base, c, section_name, file);
+            let is_local = download_base.is_some_and(|base| {
+                let p = downloads::target_path_in_dir(base, section_name, file);
                 downloads::is_downloaded(&p, file.filesize)
             });
             let right_meta = if is_local {
@@ -5349,7 +5355,10 @@ fn render_help_modal(frame: &mut Frame, area: Rect, chrome: Chrome) {
         ),
         ("  o", "Open file or activity externally via xdg-open"),
         ("  i", "Open section description reader"),
-        ("  g", "Open hyperlinks in description, page, post, or task"),
+        (
+            "  g",
+            "Open links / download file links in description, page, post, task",
+        ),
         ("  u", "Show upcoming assignment deadlines across courses"),
         ("Local Study Tools", ""),
         ("  x", "Mark / unmark entry or entire week as done"),
@@ -5374,7 +5383,7 @@ fn render_help_modal(frame: &mut Frame, area: Rect, chrome: Chrome) {
         ("  r / H", "Force refresh Moodle / toggle archived courses"),
         (
             "  t / ? / q",
-            "Theme & download settings / this help / quit",
+            "Theme, app & course directory settings / this help / quit",
         ),
     ];
 
@@ -5490,7 +5499,7 @@ fn render_link_picker_modal(
     );
     frame.render_widget(Clear, popup);
 
-    let title = format!(" Open link ({}) ", picker.links.len());
+    let title = format!(" Open link or file ({}) ", picker.links.len());
     let block = Block::bordered()
         .title(title)
         .style(chrome.panel())
@@ -5512,6 +5521,9 @@ fn render_link_picker_modal(
             } else {
                 "  ".to_owned()
             };
+            let is_file = moodle::is_file_url(&link.url);
+            let kind = if is_file { "FILE" } else { "LINK" };
+            let kind_color = if is_file { chrome.accent } else { chrome.muted };
             let right_url = if link.label == link.url {
                 String::new()
             } else {
@@ -5520,6 +5532,7 @@ fn render_link_picker_modal(
             let line = right_aligned_line(
                 vec![
                     Span::styled(num, Style::new().fg(chrome.muted)),
+                    Span::styled(format!("[{kind}] "), Style::new().fg(kind_color)),
                     Span::styled(
                         link.label.clone(),
                         Style::new()

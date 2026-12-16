@@ -6,20 +6,17 @@ use std::{
 
 use crate::model::{Course, ModuleFile};
 
-pub fn target_path(
-    base_dir: &Path,
-    course: &Course,
-    section_name: &str,
-    file: &ModuleFile,
-) -> PathBuf {
+pub fn course_dir(base_dir: &Path, course: &Course) -> PathBuf {
     let course_label = if course.shortname.trim().is_empty() {
         &course.fullname
     } else {
         &course.shortname
     };
-    let mut path = base_dir
-        .join(sanitize_segment(course_label))
-        .join(sanitize_segment(section_name));
+    base_dir.join(sanitize_segment(course_label))
+}
+
+pub fn target_path_in_dir(course_dir: &Path, section_name: &str, file: &ModuleFile) -> PathBuf {
+    let mut path = course_dir.join(sanitize_segment(section_name));
 
     for segment in file.filepath.split(['/', '\\']) {
         let trimmed = segment.trim();
@@ -161,10 +158,17 @@ mod tests {
             timemodified: None,
             mimetype: Some("text/plain".into()),
         };
-        let dest = target_path(Path::new("/tmp/noodle"), &course, "Week 1", &file);
+        let course_dir = course_dir(Path::new("/tmp/noodle"), &course);
+        assert_eq!(course_dir, PathBuf::from("/tmp/noodle/AiSD-2026"));
+        let dest = target_path_in_dir(&course_dir, "Week 1", &file);
         assert_eq!(
             dest,
             PathBuf::from("/tmp/noodle/AiSD-2026/Week 1/code/examples/karatsuba.rs")
+        );
+        let custom = target_path_in_dir(Path::new("/tmp/custom-dir"), "Week 1", &file);
+        assert_eq!(
+            custom,
+            PathBuf::from("/tmp/custom-dir/Week 1/code/examples/karatsuba.rs")
         );
     }
 

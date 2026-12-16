@@ -10,10 +10,10 @@ It lets you browse courses, weekly sections, PDFs, slides, folders, links, pages
 
 - **Smart course & week organization** — Courses are grouped by academic year and Winter/Summer semester (using both course titles and Moodle `startdate`/`enddate` metadata), keeping only the current semester open by default. Dated courses auto-open only the current week; undated courses start neatly collapsed.
 - **Fast startup & background refresh** — Loads your last-known courses and sections immediately from `${XDG_CACHE_HOME:-~/.cache}/noodle/cache.json` and refreshes in the background.
-- **Downloads & inline previews** — Downloads files on demand into a customizable structured folder (`<download_dir>/<course>/<section>/...`) and opens them via `xdg-open`, renders images inline via the **Kitty graphics protocol** (with halfblock fallback), and previews text/code/Moodle Pages directly in-place.
+- **Downloads & inline previews** — Downloads files on demand into a customizable structured folder (`<download_dir>/<course>/<section>/...`, or directly under a per-course directory if set) and opens them via `xdg-open`, renders images inline via the **Kitty graphics protocol** (with halfblock fallback), and previews text/code/Moodle Pages directly in-place.
 - **Local study workflow** — Mark individual entries or whole weeks as done (`x`), and attach your own local files (e.g. `.typ` / `.tex` solutions) to any week (`a`) with `Tab` path completion, `$EDITOR` launch (`e`), and automatic/manual companion `.pdf` linking (`Enter` / `p` / `P`).
 - **Forums, announcements & assignments** — Read-only discussion threads, assignment due dates/countdowns, submission & grading status, and downloadable attachments (shown only for courses that have them).
-- **Working hyperlinks** — Hyperlinks inside descriptions, pages, forum posts, and assignments render cleanly as underlined accent text and open via `g` (or a `1`–`9` link picker when multiple links are present). Moodle links are authenticated automatically, and links that point to files are downloaded into your workspace instead of opened in the browser.
+- **Working hyperlinks** — Hyperlinks inside descriptions, pages, forum posts, and assignments render cleanly as underlined accent text and open via `g` (or a `1`–`9` link picker when multiple links are present). Moodle links are authenticated automatically; file links are marked separately in the picker and downloaded into your configured directory instead of opened in the browser.
 - **Customizable appearance** — 10 classic terminal themes (`Catppuccin Mocha`, `Tokyo Night`, `Gruvbox Dark`, `Nord`, `Dracula`, `Rosé Pine`, `Kanagawa`, `One Dark`, `Everforest`, `Solarized Dark`) with a live-preview picker on first open, per-course theme overrides, and a customizable download directory inside the `t` settings menu.
 - **Offline demo & image preview** — Explore the full interface without logging in (`noodle --fake`), or test terminal image rendering with `noodle preview <image>`.
 
@@ -90,7 +90,7 @@ noodle
 | `H` | Toggle showing archived (hidden) Moodle courses |
 | `u` | Show upcoming assignment deadlines across courses |
 | `r` | Force refresh courses and active course |
-| `t` | Open appearance & download directory settings |
+| `t` | Open appearance, app download directory, and per-course directory settings |
 | `?` | Show keybindings help overlay |
 | `q` | Quit Noodle |
 
@@ -103,7 +103,7 @@ noodle
 | `Space` | Fold / unfold current section |
 | `z` / `Z` | Collapse / expand all sections in current course |
 | `i` (on section header) | Open section description reader |
-| `g` | Open hyperlink(s) in current description, page, post, or assignment (`1`–`9` picker if multiple) |
+| `g` | Open hyperlink(s) or download file link(s) in current description, page, post, or assignment (`1`–`9` picker if multiple; files are marked `[FILE]`) |
 | `x` | Mark / unmark entry or entire week as done (saved locally) |
 | `m` | Set weekly marks (`earned/max`, e.g. `8/10`) and auto-calculate running course total |
 | `d` / `D` | Download selected file, folder, or entire week (`D` downloads all files in a folder/assignment) |
@@ -129,12 +129,20 @@ Noodle follows the XDG Base Directory specification:
 - **Disk cache:** `${XDG_CACHE_HOME:-~/.cache}/noodle/cache.json`
 - **Default downloads:** `${XDG_DOWNLOAD_DIR:-~/Downloads}/noodle`
 
-You can customize the download directory from the CLI or inside the `t` settings menu:
+You can customize the app-wide download directory from the CLI or inside the `t` settings menu. If the app-wide directory is used, each course gets its own subdirectory (`<download_dir>/<course>/...`). You can also set a directory for a single course; that directory is used directly as the course folder instead of creating a subdirectory:
 
 ```sh
+# App-wide default (courses get subdirectories)
 noodle config download-dir ~/Studies/moodle
 noodle config download-dir --reset
+
+# Per-course override (used directly, no extra course subdirectory)
+noodle config course-dir AiSD ~/Studies/AiSD
+noodle config course-dir 123 ~/Studies/Algorithms
+noodle config course-dir AiSD --reset
 ```
+
+Per-course directories can also be set from the `t` settings menu for the active course.
 
 ---
 
